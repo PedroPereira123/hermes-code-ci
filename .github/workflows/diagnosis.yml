@@ -1,0 +1,93 @@
+name: Windows targeted diagnosis
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: hermes-diagnosis
+  cancel-in-progress: true
+env:
+  CI: 'true'
+  VP_REMOTE_CACHE: 'off'
+  GOMAXPROCS: '3'
+  RAYON_NUM_THREADS: '3'
+  NODE_OPTIONS: --max-old-space-size=8192
+jobs:
+  validate:
+    if: github.repository == 'PedroPereira123/hermes-code-ci' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [4]
+        source: [40c2f88e9d3b7fdb0d60d64d1825a09b99f99009, 1d8d18a3b505f84fd8af480ff34e5e67e34ee24e]
+    env:
+      BASELINE: ${{ matrix.source }}
+    name: ${{ matrix.source }} ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: PedroPereira123/hermes-code
+          ref: ${{ matrix.source }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - name: Verify baseline and tooling
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:BASELINE) { throw "SHA mismatch" }
+          npm.cmd install -g pnpm@12.26.0 --no-fund --no-audit
+          if ((pnpm.cmd -v) -ne "12.26.0" -or (node -v) -ne "v26.15.1") { throw "Toolchain mismatch" }
+          "STORE=$(pnpm.cmd store path)" >> $env:GITHUB_ENV
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: deps
+        with:
+          path: ${{ env.STORE }}
+          key: windows-x64-node26.15.1-pnpm12.26.0-${{ hashFiles('pnpm-lock.yaml') }}
+      - name: Install
+        run: pnpm.cmd install --frozen-lockfile *> "$env:RUNNER_TEMP/install.log"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: matrix.part == 0 && steps.deps.outputs.cache-hit != 'true'
+        with:
+          path: ${{ env.STORE }}
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+      - name: Compare
+        shell: pwsh
+        run: |
+          $part = ${{ matrix.part }}
+          $env:NO_COLOR='1'
+          git config --global user.name CI
+          git config --global user.email ci@example.invalid
+          Write-Host "IMAGE $env:ImageVersion $(git --version) $($PSVersionTable.PSVersion)"
+          $files = 'src/cli/install.test.ts src/cli/update.test.ts src/os-jank.test.ts src/preview/ServerBrowser.test.ts src/project/ProjectSetupScriptRunner.test.ts src/provider/ProviderRegistry.test.ts src/serviceLauncher.test.ts src/storageCleanup.test.ts src/vcs/GitVcsDriver.test.ts src/workspace/TaskFolders.test.ts src/cli/invocation.test.ts src/cloud/serviceLauncherClient.test.ts src/device/LocalDeviceHost.test.ts src/processRunner.test.ts src/provider/Drivers/ClaudeExecutable.test.ts src/terminal/browserCommand.test.ts src/vcs/GitVcsDriverCore.test.ts src/cli/uninstall.test.ts src/cloud/bootService.test.ts src/preview/PreviewBrowser.test.ts src/process/externalLauncher.test.ts src/provider/antigravityAuthSupport.test.ts src/resourceTelemetry/HostResources.test.ts src/startupAccess.test.ts src/workspace/WorkspaceFileSystem.test.ts'.Split(' ')
+          $pkg='apps/server'
+          $paths=@(for($i=$part;$i -lt 25;$i+=5){$files[$i]})
+          if ($part -eq 5) { $pkg='scripts'; $paths=@('install.test.ts') }
+          $paths=@('src/project/ProjectSetupScriptRunner.test.ts','src/terminal/browserCommand.test.ts','src/workspace/WorkspaceFileSystem.test.ts','src/preview/PreviewBrowser.test.ts','src/provider/Drivers/ClaudeExecutable.test.ts','src/process/externalLauncher.test.ts','src/cli/invocation.test.ts')
+          $report="$env:RUNNER_TEMP/result.json"
+          pnpm.cmd --dir $pkg exec vp test run --maxWorkers=2 --reporter=json --outputFile=$report @paths *> "$env:RUNNER_TEMP/raw.log"
+          $rc=$LASTEXITCODE
+          if (!(Test-Path $report)) { throw 'No JSON report' }
+          $result=Get-Content $report -Raw | ConvertFrom-Json -Depth 100
+          $count=0
+          foreach($suite in $result.testResults){
+            $file=$suite.name.Replace('\','/').Split("/$pkg/")[-1]
+            if($file -notin $paths){throw 'Unexpected file'}
+            $count++
+            Write-Host "FILE $file $($suite.status)"
+            foreach($t in $suite.assertionResults){
+              $hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($t.fullName))).Substring(0,16)
+              $msg=$t.failureMessages -join ' '
+              $tags=([regex]::Matches($msg,'(?i)ENOENT|EACCES|EPERM|ENOTDIR|EBUSY|EEXIST|ETIMEDOUT|ECONNREFUSED|ENOSYS|timed out|timeout|AssertionError|TypeError|missing executable|not recognized|command not found|Cannot find module|Access is denied|spawn|powershell|cmd.exe|bash|symlink|chmod|permission denied|not supported|executable doesn.t exist|playwright|chromium|exit code|git.exe|stderr|stdout|expected|path separator|invalid argument') | ForEach-Object Value | Sort-Object -Unique) -join ','
+              if ($t.status -eq 'failed'){
+                $loc=([regex]::Matches($msg,'[A-Za-z0-9]+\.test\.ts:\d+') | ForEach-Object Value | Select-Object -First 2) -join ','
+                $why=([regex]::Matches($msg,'(?i)expected (?:undefined|null|true|false|[0-9-]+) to (?:be |equal )?(?:undefined|null|true|false|[0-9-]+)|[A-Z]+: (?:operation not permitted|no such file or directory)|permission denied|[a-z]+\.exe|invalid path|command not found')| ForEach-Object Value|Sort-Object -Unique) -join ','
+                Write-Host "DETAIL $hash $loc $why"
+              }
+              Write-Host "CASE $file $hash $($t.status) $tags"
+            }
+          }
+          if ($count -ne $paths.Count){throw 'Incomplete coverage'}
+          exit $rc
