@@ -1,0 +1,77 @@
+name: Installer control
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: hermes-install-control
+  cancel-in-progress: true
+env:
+  CI: 'true'
+  VP_REMOTE_CACHE: 'off'
+  GOMAXPROCS: '3'
+  RAYON_NUM_THREADS: '3'
+  NODE_OPTIONS: --max-old-space-size=8192
+jobs:
+  validate:
+    if: github.repository == 'PedroPereira123/hermes-code-ci' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [5]
+        source: [40c2f88e9d3b7fdb0d60d64d1825a09b99f99009, 1d8d18a3b505f84fd8af480ff34e5e67e34ee24e]
+    env:
+      BASELINE: ${{ matrix.source }}
+    name: ${{ matrix.source }} ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: PedroPereira123/hermes-code
+          ref: ${{ matrix.source }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - name: Verify baseline and tooling
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:BASELINE) { throw "SHA mismatch" }
+          npm.cmd install -g pnpm@12.26.0 --no-fund --no-audit
+          if ((pnpm.cmd -v) -ne "12.26.0" -or (node -v) -ne "v26.15.1") { throw "Toolchain mismatch" }
+          "STORE=$(pnpm.cmd store path)" >> $env:GITHUB_ENV
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: deps
+        with:
+          path: ${{ env.STORE }}
+          key: windows-x64-node26.15.1-pnpm12.26.0-${{ hashFiles('pnpm-lock.yaml') }}
+      - name: Install
+        run: pnpm.cmd install --frozen-lockfile *> "$env:RUNNER_TEMP/install.log"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: matrix.part == 0 && steps.deps.outputs.cache-hit != 'true'
+        with:
+          path: ${{ env.STORE }}
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+      - name: Compare
+        shell: pwsh
+        run: |
+          $part = ${{ matrix.part }}
+          $env:NO_COLOR='1'
+          git config --global user.name CI
+          git config --global user.email ci@example.invalid
+          Write-Host "IMAGE $env:ImageVersion $(git --version) $($PSVersionTable.PSVersion)"
+          foreach ($limit in 0,0,60000) {
+            $opts=@()
+            if($limit){$opts=@('--testTimeout=60000')}
+            $report="$env:RUNNER_TEMP/out.json"
+            pnpm.cmd --dir scripts exec vp test run --maxWorkers=2 --reporter=json --outputFile=$report @opts install.test.ts *> "$env:RUNNER_TEMP/raw.log"
+            $rc=$LASTEXITCODE
+            $r=Get-Content $report -Raw | ConvertFrom-Json -Depth 100
+            foreach($t in $r.testResults.assertionResults){
+              $hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($t.fullName))).Substring(0,16)
+              if($t.status -eq 'failed' -or $hash -eq '86B854D7D160AAE4'){Write-Host "CONTROL $limit $hash $($t.status) $($t.duration)"}
+            }
+            if ($rc){$failed=1}
+          }
+          exit $failed
