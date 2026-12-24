@@ -17,7 +17,11 @@ jobs:
     if: github.repository == 'PedroPereira123/hermes-code-ci' && github.ref == 'refs/heads/main'
     runs-on: windows-2025
     timeout-minutes: 90
-    name: Windows-specific tests
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]
+    name: Windows tests ${{ matrix.part }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -35,24 +39,42 @@ jobs:
           npm.cmd install -g pnpm@12.26.0 --no-fund --no-audit
           if ((pnpm.cmd -v) -ne "12.26.0" -or (node -v) -ne "v26.15.1") { throw "Toolchain mismatch" }
           "STORE=$(pnpm.cmd store path)" >> $env:GITHUB_ENV
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: deps
         with:
           path: ${{ env.STORE }}
           key: windows-x64-node26.15.1-pnpm12.26.0-${{ hashFiles('pnpm-lock.yaml') }}
       - name: Install
         run: pnpm.cmd install --frozen-lockfile *> "$env:RUNNER_TEMP/install.log"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: matrix.part == 0 && steps.deps.outputs.cache-hit != 'true'
+        with:
+          path: ${{ env.STORE }}
+          key: ${{ steps.deps.outputs.cache-primary-key }}
       - name: Windows cases
         shell: pwsh
         run: |
+          $part = ${{ matrix.part }}
           $failed = 0
+          $env:NO_COLOR='1'
+          git config --global user.name 'CI'
+          git config --global user.email 'ci@example.invalid'
           foreach ($pkg in 'apps/server','packages/shared','scripts') {
+            if (($pkg -eq 'apps/server') -ne ($part -lt 3)) { continue }
             $files = @(git ls-files "$pkg/*.test.ts" | Where-Object { Select-String -Quiet -LiteralPath $_ -Pattern 'win32|isWindows|WindowsOnly' })
+            if ($part -lt 3) { $files = @(for($i=$part; $i -lt $files.Count; $i+=3){$files[$i]}) }
             if (!$files.Count) { throw "Missing Windows tests" }
             $paths = $files | ForEach-Object { $_.Substring($pkg.Length+1) }
             $start = Get-Date
             pnpm.cmd --dir $pkg exec vp test run --maxWorkers=2 @paths *> "$env:RUNNER_TEMP/tests.log"
             $rc = $LASTEXITCODE
             "$pkg / $($files.Count) files / exit $rc / $([int]((Get-Date)-$start).TotalSeconds) s" >> $env:GITHUB_STEP_SUMMARY
+            Write-Host "$pkg files=$($files.Count) exit=$rc"
+            $lines = Get-Content "$env:RUNNER_TEMP/tests.log" -Raw
+            foreach ($file in $paths) {
+              if ($lines -match ('(?m)(FAIL|×|❯)\s+' + [regex]::Escape($file))) { Write-Host "Check $file" }
+            }
+            [regex]::Matches($lines,'(?i)ENOSPC|ENOENT|EPERM|EACCES|AssertionError|TimeoutError|timed out|No test files found|ERR_PNPM_[A-Z_]+|\d+ (passed|failed|skipped)|Cannot find module|out of memory') | ForEach-Object Value | Group-Object | Select-Object Name,Count | Format-Table
             if ($rc) { $failed = 1 }
           }
           exit $failed
