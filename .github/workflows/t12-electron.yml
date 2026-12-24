@@ -1,0 +1,64 @@
+name: T1.2 electron
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: t12-electron
+  cancel-in-progress: true
+env:
+  BASELINE: 40c2f88e9d3b7fdb0d60d64d1825a09b99f99009
+  CI: 'true'
+  VP_REMOTE_CACHE: 'off'
+  GOMAXPROCS: '3'
+  RAYON_NUM_THREADS: '3'
+  NODE_OPTIONS: --max-old-space-size=8192
+jobs:
+  validate:
+    if: github.repository == 'PedroPereira123/hermes-code-ci' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: PedroPereira123/hermes-code
+          ref: ${{ env.BASELINE }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - name: Verify baseline and tooling
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:BASELINE) { throw "SHA mismatch" }
+          npm.cmd install -g pnpm@12.26.0 --no-fund --no-audit
+          if ((pnpm.cmd -v) -ne "12.26.0" -or (node -v) -ne "v26.15.1") { throw "Toolchain mismatch" }
+          "STORE=$(pnpm.cmd store path)" >> $env:GITHUB_ENV
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: deps
+        with:
+          path: ${{ env.STORE }}
+          key: windows-x64-node26.15.1-pnpm12.26.0-${{ hashFiles('pnpm-lock.yaml') }}
+      - name: Install
+        run: pnpm.cmd install --frozen-lockfile *> "$env:RUNNER_TEMP/install.log"
+      - name: Probe
+        shell: pwsh
+        run: |
+          $temp=$env:RUNNER_TEMP
+          $env:T3CODE_DISABLE_AUTO_UPDATE='true'
+          $env:T3CODE_TELEMETRY_ENABLED='false'
+          $env:T3CODE_HOME="$temp\synthetic-desktop"
+          pnpm.cmd exec vp run --filter @t3tools/desktop ensure:electron *> "$temp\install-electron"
+          if($LASTEXITCODE){throw 'electron installation'}
+          $electron=node -p "require('./apps/desktop/node_modules/electron')"
+          pnpm.cmd run build:desktop *> "$temp\desktop"
+          if($LASTEXITCODE){
+           Select-String -Path "$temp\desktop" -Pattern 'ENOENT|not found|error [A-Z]+\d+|ERR_[A-Z_]+|[a-zA-Z-]+\.mjs:\d+' -AllMatches | ForEach-Object {$_.Matches.Value} | Select-Object -First 15
+           throw 'desktop build'
+          }
+          Write-Host "T12 desktopBuild=true"
+          node scripts/smoke-desktop-app.ts --executable "$electron" --app apps/desktop --artifacts-dir "$temp\private" *> "$temp\smoke"
+          $rc=$LASTEXITCODE
+          Select-String -Path "$temp\smoke" -Pattern 'Desktop launch check passed|opening the thread|finding |timeout|TimeoutError|ERR_[A-Z_]+|ENOENT|EPERM|smoke-desktop-app.ts:\d+|waiting for [A-Za-z ]+' -AllMatches | ForEach-Object {$_.Matches.Value} | Select-Object -First 20
+          Write-Host "T12 smokeExit=$rc"
+          exit $rc
