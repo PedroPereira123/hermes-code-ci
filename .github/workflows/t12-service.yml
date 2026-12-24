@@ -1,0 +1,87 @@
+name: T1.2 service
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: t12-service
+  cancel-in-progress: true
+env:
+  BASELINE: 40c2f88e9d3b7fdb0d60d64d1825a09b99f99009
+  CI: 'true'
+  VP_REMOTE_CACHE: 'off'
+  GOMAXPROCS: '3'
+  RAYON_NUM_THREADS: '3'
+  NODE_OPTIONS: --max-old-space-size=8192
+jobs:
+  validate:
+    if: github.repository == 'PedroPereira123/hermes-code-ci' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: PedroPereira123/hermes-code
+          ref: ${{ env.BASELINE }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - name: Verify baseline and tooling
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:BASELINE) { throw "SHA mismatch" }
+          npm.cmd install -g pnpm@12.26.0 --no-fund --no-audit
+          if ((pnpm.cmd -v) -ne "12.26.0" -or (node -v) -ne "v26.15.1") { throw "Toolchain mismatch" }
+          "STORE=$(pnpm.cmd store path)" >> $env:GITHUB_ENV
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: deps
+        with:
+          path: ${{ env.STORE }}
+          key: windows-x64-node26.15.1-pnpm12.26.0-${{ hashFiles('pnpm-lock.yaml') }}
+      - name: Install
+        run: pnpm.cmd install --frozen-lockfile *> "$env:RUNNER_TEMP/install.log"
+      - name: Probe
+        shell: pwsh
+        run: |
+          Set-Location apps/server
+          @'
+          const pty=require('node-pty'),fs=require('fs'),path=require('path'),{spawnSync}=require("node:child_process"),{DatabaseSync}=require("node:sqlite")
+          const home=fs.mkdtempSync(path.join(process.env.RUNNER_TEMP,'synthetic-')),repo=path.join(home,'fixture'),cli=path.resolve("src/bin.ts")
+          fs.mkdirSync(repo)
+          const env={...process.env,T3CODE_HOME:home,T3CODE_TELEMETRY_ENABLED:"false"}
+          const sleep=n=>new Promise(r=>setTimeout(r,n))
+          const log=(name,v)=>{console.log("T12 "+name+"="+v);if(!v)process.exitCode=1}
+          let term,exited
+          async function ready(){
+           try{let r=await fetch('http://127.0.0.1:17462/',{signal:AbortSignal.timeout(1500)});return r.status>0}catch{return false}
+          }
+          async function start(){
+           if(await ready())throw Error("occupied")
+           exited=false
+           term=pty.spawn(process.execPath,[cli,"--no-browser","--host","127.0.0.1","--port","17462"],{cwd:repo,env,cols:100,rows:30})
+           term.onData(()=>{});term.onExit(()=>{exited=true})
+           for(let i=0;i<100&&!exited;i++){if(await ready())return;await sleep(1000)}
+           throw Error("start")
+          }
+          async function stop(hard){
+           if(hard)process.kill(term.pid,"SIGKILL");else term.write("\x03")
+           for(let i=0;i<40&&!exited;i++)await sleep(500)
+           log(hard?"interrupted":"shutdown",exited&&!(await ready()))
+           if(!exited)throw Error("stop")
+          }
+          function check(){
+           const db=new DatabaseSync(path.join(home,"userdata","statev2.sqlite"),{readOnly:true})
+           const ok=db.prepare("PRAGMA integrity_check").get().integrity_check==="ok"
+           const saved=db.prepare("SELECT count(*) n FROM audit_marker WHERE value=42").get().n===1
+           db.close();return ok&&saved
+          }
+          ;(async()=>{
+           await start();log("start",true)
+           const db=new DatabaseSync(path.join(home,"userdata","statev2.sqlite"))
+           db.exec("CREATE TABLE audit_marker(value INTEGER); INSERT INTO audit_marker VALUES(42)");db.close()
+           await stop(false);await start();log("normalRecovery",check())
+           await stop(true);await sleep(3000);log("noSupervisor",!(await ready()))
+           await start();log("crashRecovery",check());await stop(false)
+          })().catch(e=>{console.log("T12 exception "+e.name+" "+(e.code||"other"));process.exitCode=1;try{term.kill()}catch{}})
+          '@ | node
