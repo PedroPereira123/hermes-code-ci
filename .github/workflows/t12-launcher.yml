@@ -1,0 +1,91 @@
+name: T1.2 launcher
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: t12-launcher
+  cancel-in-progress: true
+env:
+  BASELINE: 40c2f88e9d3b7fdb0d60d64d1825a09b99f99009
+  CI: 'true'
+  VP_REMOTE_CACHE: 'off'
+  GOMAXPROCS: '3'
+  RAYON_NUM_THREADS: '3'
+  NODE_OPTIONS: --max-old-space-size=8192
+jobs:
+  validate:
+    if: github.repository == 'PedroPereira123/hermes-code-ci' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: PedroPereira123/hermes-code
+          ref: ${{ env.BASELINE }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - name: Verify baseline and tooling
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:BASELINE) { throw "SHA mismatch" }
+          npm.cmd install -g pnpm@12.26.0 --no-fund --no-audit
+          if ((pnpm.cmd -v) -ne "12.26.0" -or (node -v) -ne "v26.15.1") { throw "Toolchain mismatch" }
+          "STORE=$(pnpm.cmd store path)" >> $env:GITHUB_ENV
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: deps
+        with:
+          path: ${{ env.STORE }}
+          key: windows-x64-node26.15.1-pnpm12.26.0-${{ hashFiles('pnpm-lock.yaml') }}
+      - name: Install
+        run: pnpm.cmd install --frozen-lockfile *> "$env:RUNNER_TEMP/install.log"
+      - name: Probe
+        shell: pwsh
+        run: |
+          pnpm.cmd --dir apps/server run build:exe *> "$env:RUNNER_TEMP/build"
+          if($LASTEXITCODE){throw 'native build'}
+          Set-Location apps/server
+          @'
+          import {Launcher} from "./src/serviceLauncher.ts"
+          import fs from "node:fs"
+          import path from "node:path"
+          import {setTimeout as pause} from "node:timers/promises"
+          const version=JSON.parse(fs.readFileSync("package.json")).version
+          const home=fs.mkdtempSync(path.join(process.env.RUNNER_TEMP,"t12-"))
+          const dir=path.join(home,"runtime","versions",version)
+          fs.mkdirSync(dir,{recursive:true})
+          fs.copyFileSync(fs.existsSync("dist-exe/t3.exe")?"dist-exe/t3.exe":"dist-exe/t3",path.join(dir,"t3.exe"))
+          fs.symlinkSync(path.resolve("node_modules"),path.join(dir,"node_modules"),"junction")
+          fs.writeFileSync(path.join(dir,".install-complete"),version)
+          const state={protocol:4,activeVersion:version}
+          fs.writeFileSync(path.join(home,"runtime","service-state.json"),JSON.stringify(state))
+          const children=[]
+          const log=(key,v)=>console.log("T12 "+key+"="+v)
+          const launcher=new Launcher(home,state,{environment:{...process.env,T3CODE_HOME:home,T3CODE_PORT:"17742",T3CODE_NO_BROWSER:"1",T3CODE_HOST:"127.0.0.1",T3CODE_TELEMETRY_ENABLED:"false"},output:fs.openSync(path.join(home,"private.log"),"a"),onChildSpawn:c=>children.push(c)})
+          let done=false
+          const run=launcher.run().catch(e=>{log("launcherError",e.name);process.exitCode=1}).finally(()=>done=true)
+          async function wait(n){
+           for(let i=0;i<90&&!done;i++){
+            const c=children[n]
+            if(c&&c.exitCode===null&&c.signalCode===null){
+             try{await fetch("http://127.0.0.1:17742/",{signal:AbortSignal.timeout(1500)});return true}catch{}
+            }
+            await pause(1000)
+           }
+           return false
+          }
+          const started=await wait(0)
+          log("nativeReady",started)
+          if(started){
+           children[0].kill("SIGKILL")
+           const recovered=await wait(1)
+           log("supervisorRestart",recovered)
+           log("launcherExited",done)
+           if(!recovered)process.exitCode=1
+          }else process.exitCode=1
+          if(!done)await launcher.stop("SIGINT")
+          await run
+          log("allChildrenStopped",children.every(c=>c.exitCode!==null||c.signalCode!==null))
+          '@ | node --input-type=module
