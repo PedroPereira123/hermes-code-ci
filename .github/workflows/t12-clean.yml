@@ -1,0 +1,98 @@
+name: T1.2 clean
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: t12-clean
+  cancel-in-progress: true
+env:
+  BASELINE: 40c2f88e9d3b7fdb0d60d64d1825a09b99f99009
+  CI: 'true'
+  VP_REMOTE_CACHE: 'off'
+  GOMAXPROCS: '3'
+  RAYON_NUM_THREADS: '3'
+  NODE_OPTIONS: --max-old-space-size=8192
+jobs:
+  validate:
+    if: github.repository == 'PedroPereira123/hermes-code-ci' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: PedroPereira123/hermes-code
+          ref: ${{ env.BASELINE }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - name: Verify baseline and tooling
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:BASELINE) { throw "SHA mismatch" }
+          npm.cmd install -g pnpm@12.26.0 --no-fund --no-audit
+          if ((pnpm.cmd -v) -ne "12.26.0" -or (node -v) -ne "v26.15.1") { throw "Toolchain mismatch" }
+          "STORE=$(pnpm.cmd store path)" >> $env:GITHUB_ENV
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: deps
+        with:
+          path: ${{ env.STORE }}
+          key: windows-x64-node26.15.1-pnpm12.26.0-${{ hashFiles('pnpm-lock.yaml') }}
+      - name: Install
+        run: pnpm.cmd install --frozen-lockfile *> "$env:RUNNER_TEMP/install.log"
+      - name: Probe
+        shell: pwsh
+        run: |
+          $dir='apps/server/src/vcs'
+          $source=Get-Content "$dir/GitVcsDriverCore.test.ts" -Raw
+          $probe = @"
+              it.effect("T12 synthetic", () => Effect.gen(function* () {
+                const cwd=yield* makeTmpDir()
+                const {initialBranch}=yield* initRepoWithCommit(cwd)
+                const fs=yield* FileSystem.FileSystem, p=yield* Path.Path
+                const root=yield* makeTmpDir("t12-synthetic-")
+                const driver=yield* GitVcsDriver.GitVcsDriver
+                const [live,away,stale,empty]=["live","away","stale","empty"].map(x=>p.join(root,x))
+                const log=(k,v)=>console.log("T12 "+k+"="+String(v))
+                for(const path of [live,away,stale,empty])yield* driver.createWorktree({cwd,path,refName:initialBranch,newRefName:"feature/"+p.basename(path)})
+                const dirty=p.join(root,"dirty")
+                yield* driver.createWorktree({cwd,path:dirty,refName:initialBranch,newRefName:"feature/dirty"})
+                for(const file of ["edit","stage"])yield* fs.writeFileString(p.join(dirty,file),"base")
+                yield* git(dirty,["add","."])
+                yield* git(dirty,["commit","-m","local-only"])
+                for(const file of ["edit","stage","untracked"])yield* fs.writeFileString(p.join(dirty,file),"changed-"+file)
+                yield* git(dirty,["add","stage"])
+                yield* fs.writeFileString(p.join(dirty,"stage"),"different")
+                const snap=()=>Effect.gen(function*(){return [yield* git(dirty,["rev-parse","HEAD"]),yield* git(dirty,["write-tree"]),yield* git(dirty,["status","--porcelain"]),yield* git(dirty,["diff"]),yield* fs.readFileString(p.join(dirty,"untracked"))]})
+                const prev=yield* snap()
+                const rm=yield* Effect.exit(driver.removeWorktree({cwd,path:dirty}))
+                log("dirtyRejected",rm._tag==="Failure")
+                log("dirtyIntact",JSON.stringify(prev)===JSON.stringify(yield* snap()))
+                yield* fs.rename(away,away+"-offline")
+                yield* fs.remove(stale,{recursive:true})
+                yield* driver.removeWorktree({cwd,path:p.join(root,"never-registered")})
+                const list=yield* git(cwd,["worktree","list","--porcelain"])
+                log("offlineRegistration",list.includes("feature/away"))
+                log("staleRemoved",!list.includes("feature/stale"))
+                yield* driver.pruneWorktrees({cwd,path:live,branch:"feature/stale"})
+                for(const entry of NodeFS.readdirSync(empty))yield* fs.remove(p.join(empty,entry),{recursive:true})
+                const ino=NodeFS.statSync(empty).ino
+                yield* driver.pruneWorktrees({cwd,path:empty,branch:"feature/empty"})
+                const made=yield* Effect.exit(driver.createWorktree({cwd,path:empty,refName:"feature/empty"}))
+                log("emptyReused",made._tag==="Success"&&NodeFS.statSync(empty).ino===ino)
+                yield* fs.rename(away+"-offline",away)
+                log("liveExists",NodeFS.existsSync(live))
+                const q=yield* Effect.exit(git(away,["status","--porcelain"]))
+                log("cleanReconnected",q._tag==="Success"&&q.value==="")
+                log("emptyClean",(yield* git(empty,["status","--porcelain"]))==="")
+                log("end",true)
+                assert.include(list,"feature/away")
+              }))
+          "@
+          $source.Replace('    it.effect("prunes stale registrations',$probe+[Environment]::NewLine+'    it.effect("prunes stale registrations') | Set-Content "$dir/HermesAudit.test.ts" -Encoding utf8
+          pnpm.cmd --dir apps/server exec vp test run src/vcs/HermesAudit.test.ts -t 'T12 synthetic' *> "$env:RUNNER_TEMP/test"
+          $rc=$LASTEXITCODE
+          Select-String -Path "$env:RUNNER_TEMP/test" -Pattern 'T12 [a-zA-Z-]+=(true|false)|HermesAudit.test.ts:\d+|[A-Z]+Error|ENOENT|EPERM' -AllMatches | ForEach-Object {$_.Matches.Value}
+          git diff --quiet
+          exit $rc
