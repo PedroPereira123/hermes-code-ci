@@ -59,7 +59,7 @@ jobs:
           async function start(){
            if(await ready())throw Error("occupied")
            exited=false
-           term=pty.spawn(process.execPath,[cli,"--no-browser","--host","127.0.0.1","--port","17462"],{cwd:repo,env,cols:100,rows:30})
+           term=pty.spawn(process.execPath,[cli,"serve","--base-dir",home,"--no-browser","--host","127.0.0.1","--port","17462"],{cwd:repo,env,cols:100,rows:30})
            term.onData(()=>{});term.onExit(()=>{exited=true})
            for(let i=0;i<100&&!exited;i++){if(await ready())return;await sleep(1000)}
            throw Error("start")
@@ -72,16 +72,19 @@ jobs:
           }
           function check(){
            const db=new DatabaseSync(path.join(home,"userdata","statev2.sqlite"),{readOnly:true})
-           const ok=db.prepare("PRAGMA integrity_check").get().integrity_check==="ok"
-           const saved=db.prepare("SELECT count(*) n FROM audit_marker WHERE value=42").get().n===1
+           db.exec("PRAGMA busy_timeout=10000");const ok=db.prepare("PRAGMA integrity_check").get().integrity_check==="ok"
+           const saved=db.prepare("SELECT count(*) n FROM projection_projects WHERE title=?").get("audit-fixture").n>=1
            db.close();return ok&&saved
           }
           ;(async()=>{
            await start();log("start",true)
-           const db=new DatabaseSync(path.join(home,"userdata","statev2.sqlite"))
-           db.exec("CREATE TABLE audit_marker(value INTEGER); INSERT INTO audit_marker VALUES(42)");db.close()
+           const fixture=path.join(home,'audit-fixture');fs.mkdirSync(fixture)
+           const add=spawnSync(process.execPath,[cli,"project","add","--base-dir",home,fixture],{env,cwd:repo,timeout:90000})
+           log("added",add.status===0)
+           log("database",fs.existsSync(path.join(home,"userdata","statev2.sqlite")))
+           log("before",check())
            await stop(false);await start();log("normalRecovery",check())
            await stop(true);await sleep(3000);log("noSupervisor",!(await ready()))
            await start();log("crashRecovery",check());await stop(false)
-          })().catch(e=>{console.log("T12 exception "+e.name+" "+(e.code||"other"));process.exitCode=1;try{term.kill()}catch{}})
+          })().catch(e=>{console.log("T12 reason "+(e.message.match(/locked|busy|unable to open|no such table|no such column|occupied|start|stop|malformed/)||["other"])[0]);console.log("T12 exception "+e.name+" "+(e.code||"other"));process.exitCode=1;try{term.kill()}catch{}})
           '@ | node
