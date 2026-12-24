@@ -86,10 +86,11 @@ jobs:
               sudo apt-get install -y -qq libsecret-1-dev pkg-config xvfb
               run_check vp run --filter @t3tools/desktop ensure:electron
               run_check pnpm build
+              echo "Checking build outputs"
               test -s apps/web/dist/index.html
-              test -d apps/docs/dist
+              test -s apps/docs/dist/index.html
               test -s apps/server/dist/client/index.html
-              test -d apps/desktop/dist ;;
+              test -s apps/desktop/dist-electron/boot.cjs ;;
             native)
               for crate in resource-monitor kde-snap-shot hyprland-snap-shot; do
                 run_check cargo fmt --manifest-path "native/$crate/Cargo.toml" -- --check
