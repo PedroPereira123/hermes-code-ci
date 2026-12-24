@@ -1,0 +1,76 @@
+name: T1.2 powershell
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: t12-powershell
+  cancel-in-progress: true
+env:
+  BASELINE: 40c2f88e9d3b7fdb0d60d64d1825a09b99f99009
+  CI: 'true'
+  VP_REMOTE_CACHE: 'off'
+  GOMAXPROCS: '3'
+  RAYON_NUM_THREADS: '3'
+  NODE_OPTIONS: --max-old-space-size=8192
+jobs:
+  validate:
+    if: github.repository == 'PedroPereira123/hermes-code-ci' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: PedroPereira123/hermes-code
+          ref: ${{ env.BASELINE }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - name: Verify baseline and tooling
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:BASELINE) { throw "SHA mismatch" }
+          npm.cmd install -g pnpm@12.26.0 --no-fund --no-audit
+          if ((pnpm.cmd -v) -ne "12.26.0" -or (node -v) -ne "v26.15.1") { throw "Toolchain mismatch" }
+          "STORE=$(pnpm.cmd store path)" >> $env:GITHUB_ENV
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: deps
+        with:
+          path: ${{ env.STORE }}
+          key: windows-x64-node26.15.1-pnpm12.26.0-${{ hashFiles('pnpm-lock.yaml') }}
+      - name: Install
+        run: pnpm.cmd install --frozen-lockfile *> "$env:RUNNER_TEMP/install.log"
+      - name: Probe
+        shell: pwsh
+        run: |
+          Set-Location apps/server
+          @'
+          const fs=require("fs"),pty=require("node-pty"),{stripTypeScriptTypes}=require("node:module"),{stripVTControlCharacters:clean}=require("node:util")
+          function extract(path,name){
+           const s=fs.readFileSync(path,"utf8"),i=s.indexOf("function "+name+"(")
+           if(i<0)throw Error("missing")
+           return Function(stripTypeScriptTypes(s.slice(i,s.indexOf("\n}",i)+2))+"\nreturn "+name)()
+          }
+          const wrap=extract("src/project/ProjectSetupScriptRunner.ts","wrapCommandForCompletion")
+          const input=extract("../../packages/shared/src/projectScripts.ts","projectScriptTerminalInput")
+          async function probe(shell,id,cmd,expected){
+           let terminal=pty.spawn(shell,["-NoProfile","-NoLogo"],{cols:240,rows:40,cwd:process.env.RUNNER_TEMP,env:process.env,useConpty:true})
+           let out="",sent=false
+           const actual=await new Promise(resolve=>{
+             const timer=setTimeout(()=>resolve("timeout"),25000)
+             terminal.onExit(()=>{clearTimeout(timer);resolve("closed")})
+             terminal.onData(s=>{
+               out+=s
+               if(!sent&&clean(out).includes("> ")){sent=true;terminal.write(input(wrap(cmd,"powershell","T12_RESULT_")))}
+               const m=clean(out).match(/T12_RESULT_(-?\d+)/)
+               if(m){clearTimeout(timer);resolve(Number(m[1]))}
+             })
+           })
+           try{terminal.kill()}catch{}
+           const ok=actual===expected&&(id!=="multi"||clean(out).includes("value42"))
+           console.log("T12 "+shell+" "+id+" expected="+expected+" actual="+actual+" ok="+ok)
+           if(!ok)process.exitCode=1
+          }
+          ;(async()=>{for(const shell of ["pwsh.exe","powershell.exe"])for(const t of [["success","Write-Output ok",0],["multi","$n=40\nWrite-Output ('value'+($n+2))",0],["native","cmd.exe /d /c exit 7",7],["throw","throw 'synthetic'",1],["explicit","exit 5",5]])await probe(shell,...t)})().catch(e=>{console.log("T12 exception "+e.name);process.exitCode=1})
+          '@ | node
