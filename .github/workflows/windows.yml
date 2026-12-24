@@ -1,0 +1,58 @@
+name: Hermes Windows
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: hermes-windows
+  cancel-in-progress: true
+env:
+  BASELINE: 40c2f88e9d3b7fdb0d60d64d1825a09b99f99009
+  CI: 'true'
+  VP_REMOTE_CACHE: 'off'
+  GOMAXPROCS: '3'
+  RAYON_NUM_THREADS: '3'
+  NODE_OPTIONS: --max-old-space-size=8192
+jobs:
+  validate:
+    if: github.repository == 'PedroPereira123/hermes-code-ci' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    name: Windows-specific tests
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: PedroPereira123/hermes-code
+          ref: ${{ env.BASELINE }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - name: Verify baseline and tooling
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:BASELINE) { throw "SHA mismatch" }
+          npm.cmd install -g pnpm@12.26.0 --no-fund --no-audit
+          if ((pnpm.cmd -v) -ne "12.26.0" -or (node -v) -ne "v26.15.1") { throw "Toolchain mismatch" }
+          "STORE=$(pnpm.cmd store path)" >> $env:GITHUB_ENV
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ env.STORE }}
+          key: windows-x64-node26.15.1-pnpm12.26.0-${{ hashFiles('pnpm-lock.yaml') }}
+      - name: Install
+        run: pnpm.cmd install --frozen-lockfile *> "$env:RUNNER_TEMP/install.log"
+      - name: Windows cases
+        shell: pwsh
+        run: |
+          $failed = 0
+          foreach ($pkg in 'apps/server','packages/shared','scripts') {
+            $files = @(git ls-files "$pkg/*.test.ts" | Where-Object { Select-String -Quiet -LiteralPath $_ -Pattern 'win32|isWindows|WindowsOnly' })
+            if (!$files.Count) { throw "Missing Windows tests" }
+            $paths = $files | ForEach-Object { $_.Substring($pkg.Length+1) }
+            $start = Get-Date
+            pnpm.cmd --dir $pkg exec vp test run --maxWorkers=2 @paths *> "$env:RUNNER_TEMP/tests.log"
+            $rc = $LASTEXITCODE
+            "$pkg / $($files.Count) files / exit $rc / $([int]((Get-Date)-$start).TotalSeconds) s" >> $env:GITHUB_STEP_SUMMARY
+            if ($rc) { $failed = 1 }
+          }
+          exit $failed
