@@ -1,9 +1,15 @@
 name: Hermes baseline
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        type: choice
+        options: [all, build, tests, lint, typecheck, native]
+        default: all
 permissions:
   contents: read
 concurrency:
-  group: hermes-baseline
+  group: hermes-baseline-${{ inputs.scope }}
   cancel-in-progress: true
 env:
   BASELINE: 40c2f88e9d3b7fdb0d60d64d1825a09b99f99009
@@ -20,7 +26,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        task: [lint, typecheck, build, tests]
+        task: ${{ fromJSON(inputs.scope == 'all' && '["lint","typecheck","build","tests","native"]' || format('["{0}"]', inputs.scope)) }}
+    concurrency:
+      group: hermes-task-${{ matrix.task }}
+      cancel-in-progress: false
     name: ${{ matrix.task }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -61,10 +70,10 @@ jobs:
           echo "Baseline $BASELINE" >> "$GITHUB_STEP_SUMMARY"
           run_check() {
             local start=$SECONDS rc=0
-            echo "Starting $1"
+            echo "Starting $1 $2"
             "$@" > "$RUNNER_TEMP/check.log" 2>&1 || rc=$?
             echo "- $1 $2 / exit $rc / $((SECONDS-start)) s" >> "$GITHUB_STEP_SUMMARY"
-            grep -Eo '(Test Files|Tests) +[0-9]+ (passed|failed)|TS[0-9]{4}|ERR_PNPM_[A-Z_]+|[0-9]+ (errors|warnings)|[Oo]ut of memory|No packages matched' "$RUNNER_TEMP/check.log" | sort | uniq -c | head -40 || true
+            grep -Eo '(Test Files|Tests) +[0-9]+ (passed|failed)|TS[0-9]{4}|ERR_PNPM_[A-Z_]+|[0-9]+ (errors|warnings)|[Oo]ut of memory|No packages matched|libsecret-1|ENOSPC|ENOENT|EACCES|not found|[[:alnum:]_./-]+[.]test[.](tsx|ts)|[[:alnum:]_-]+:build|failed to resolve|ELIFECYCLE|Killed|Error: [A-Za-z]+' "$RUNNER_TEMP/check.log" | sort | uniq -c | head -40 || true
             return "$rc"
           }
           case "${{ matrix.task }}" in
@@ -73,10 +82,19 @@ jobs:
               run_check vp run --filter @t3tools/marketing typecheck
               run_check effect-tsgo vp check --no-lint ;;
             build)
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq libsecret-1-dev pkg-config xvfb
+              run_check vp run --filter @t3tools/desktop ensure:electron
               run_check pnpm build
               test -s apps/web/dist/index.html
               test -d apps/docs/dist
-              run_check pnpm --dir apps/server run build:bundle ;;
+              test -s apps/server/dist/client/index.html
+              test -d apps/desktop/dist ;;
+            native)
+              for crate in resource-monitor kde-snap-shot hyprland-snap-shot; do
+                run_check cargo fmt --manifest-path "native/$crate/Cargo.toml" -- --check
+                run_check cargo test --locked --manifest-path "native/$crate/Cargo.toml"
+              done ;;
             tests)
               sudo apt-get update -qq
               sudo apt-get install -y -qq libsecret-1-dev pkg-config xvfb
