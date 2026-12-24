@@ -1,0 +1,89 @@
+name: Hermes baseline
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: hermes-baseline
+  cancel-in-progress: true
+env:
+  BASELINE: 40c2f88e9d3b7fdb0d60d64d1825a09b99f99009
+  CI: 'true'
+  VP_REMOTE_CACHE: 'off'
+  GOMAXPROCS: '3'
+  RAYON_NUM_THREADS: '3'
+  NODE_OPTIONS: --max-old-space-size=8192
+jobs:
+  validate:
+    if: github.repository == 'PedroPereira123/hermes-code-ci' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [lint, typecheck, build, tests]
+    name: ${{ matrix.task }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: PedroPereira123/hermes-code
+          ref: ${{ env.BASELINE }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - name: Verify immutable inputs
+        run: |
+          test "$(git rev-parse HEAD)" = "$BASELINE"
+          test "$(node -v)" = v26.15.1
+          npm install -g pnpm@12.26.0 --no-audit --no-fund
+          test "$(pnpm -v)" = 12.26.0
+          echo "STORE=$(pnpm store path)" >> "$GITHUB_ENV"
+          df -h .
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: deps
+        with:
+          path: ${{ env.STORE }}
+          key: linux-x64-node26.15.1-pnpm12.26.0-${{ hashFiles('pnpm-lock.yaml') }}
+      - name: Frozen install
+        run: |
+          pnpm install --frozen-lockfile > "$RUNNER_TEMP/install.log" 2>&1
+          git diff --exit-code --quiet -- pnpm-lock.yaml
+          echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: matrix.task == 'lint' && steps.deps.outputs.cache-hit != 'true'
+        with:
+          path: ${{ env.STORE }}
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+      - name: Validate
+        run: |
+          set -uo pipefail
+          echo "Baseline $BASELINE" >> "$GITHUB_STEP_SUMMARY"
+          run_check() {
+            local start=$SECONDS rc=0
+            echo "Starting $1"
+            "$@" > "$RUNNER_TEMP/check.log" 2>&1 || rc=$?
+            echo "- $1 $2 / exit $rc / $((SECONDS-start)) s" >> "$GITHUB_STEP_SUMMARY"
+            grep -Eo '(Test Files|Tests) +[0-9]+ (passed|failed)|TS[0-9]{4}|ERR_PNPM_[A-Z_]+|[0-9]+ (errors|warnings)|[Oo]ut of memory|No packages matched' "$RUNNER_TEMP/check.log" | sort | uniq -c | head -40 || true
+            return "$rc"
+          }
+          case "${{ matrix.task }}" in
+            lint) run_check pnpm check ;;
+            typecheck)
+              run_check vp run --filter @t3tools/marketing typecheck
+              run_check effect-tsgo vp check --no-lint ;;
+            build)
+              run_check pnpm build
+              test -s apps/web/dist/index.html
+              test -d apps/docs/dist
+              run_check pnpm --dir apps/server run build:bundle ;;
+            tests)
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq libsecret-1-dev pkg-config xvfb
+              run_check vp run --filter @t3tools/desktop ensure:electron
+              run_check node apps/web/node_modules/playwright/cli.js install --with-deps --only-shell chromium
+              run_check node apps/server/node_modules/playwright-core/cli.js install --with-deps --only-shell chromium
+              run_check xvfb-run -a pnpm test ;;
+          esac
+      - if: always()
+        run: echo "Job ${{ matrix.task }} / ${{ job.status }} / $BASELINE" >> "$GITHUB_STEP_SUMMARY"
